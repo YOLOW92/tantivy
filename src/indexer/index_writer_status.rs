@@ -34,6 +34,11 @@ impl<D: Document> IndexWriterStatus<D> {
             inner: Some(self.inner.clone()),
         }
     }
+
+    /// Kills the index writer status, preventing further operations from being accepted.
+    pub(crate) fn kill(&self) {
+        self.inner.kill();
+    }
 }
 
 struct Inner<D: Document> {

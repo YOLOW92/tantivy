@@ -358,11 +358,22 @@ impl<D: Document> IndexWriter<D> {
         self.drop_sender();
 
         let former_workers_handles = std::mem::take(&mut self.workers_join_handle);
+        let mut first_worker_error = None;
         for join_handle in former_workers_handles {
-            join_handle
+            let worker_res = join_handle
                 .join()
-                .map_err(|_| error_in_index_worker_thread("Worker thread panicked."))?
-                .map_err(|_| error_in_index_worker_thread("Worker thread failed."))?;
+                .map_err(|_| error_in_index_worker_thread("Worker thread panicked."))
+                .and_then(|res| {
+                    res.map_err(|_| error_in_index_worker_thread("Worker thread failed."))
+                });
+            if let Err(err) = worker_res {
+                if first_worker_error.is_none() {
+                    first_worker_error = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_worker_error {
+            return Err(err);
         }
 
         let result = self
@@ -521,6 +532,9 @@ impl<D: Document> IndexWriter<D> {
     /// }
     /// ```
     pub fn delete_all_documents(&self) -> crate::Result<Opstamp> {
+        if !self.index_writer_status.is_alive() {
+            return Err(error_in_index_worker_thread("An index writer was killed."));
+        }
         // Delete segments
         self.segment_updater.remove_all_segments();
         // Return new stamp - reverted stamp
@@ -630,18 +644,41 @@ impl<D: Document> IndexWriter<D> {
         // committed segments.
         debug!("Preparing commit");
 
-        // this will drop the current document channel
-        // and recreate a new one.
-        self.recreate_document_channel();
+        // Close the current document channel so workers drain pending documents and exit,
+        // without replacing `index_writer_status` before we verify all workers succeeded.
+        self.drop_sender();
 
         let former_workers_join_handle = std::mem::take(&mut self.workers_join_handle);
-
+        let mut first_worker_error = None;
         for worker_handle in former_workers_join_handle {
-            let indexing_worker_result = worker_handle
-                .join()
-                .map_err(|e| TantivyError::ErrorInThread(format!("{e:?}")))?;
-            indexing_worker_result?;
-            self.add_indexing_worker()?;
+            let worker_result = match worker_handle.join() {
+                Ok(res) => res,
+                Err(panic_payload) => Err(TantivyError::ErrorInThread(format!("{panic_payload:?}"))),
+            };
+            if let Err(err) = worker_result {
+                if first_worker_error.is_none() {
+                    first_worker_error = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_worker_error {
+            self.index_writer_status.kill();
+            return Err(err);
+        }
+        if !self.index_writer_status.is_alive() {
+            return Err(error_in_index_worker_thread("An index writer was killed."));
+        }
+
+        // All previous workers exited cleanly; recreate the document channel and spawn fresh
+        // workers for subsequent operations.
+        self.recreate_document_channel();
+        if let Err(err) = self.start_workers() {
+            self.index_writer_status.kill();
+            self.drop_sender();
+            for worker_handle in self.workers_join_handle.drain(..) {
+                let _ = worker_handle.join();
+            }
+            return Err(err);
         }
 
         let commit_opstamp = self.stamper.stamp();
@@ -710,6 +747,9 @@ impl<D: Document> IndexWriter<D> {
     /// only after calling `commit()`.
     #[doc(hidden)]
     pub fn delete_query(&self, query: Box<dyn Query>) -> crate::Result<Opstamp> {
+        if !self.index_writer_status.is_alive() {
+            return Err(error_in_index_worker_thread("An index writer was killed."));
+        }
         let weight = query.weight(EnableScoring::disabled_from_schema(&self.index.schema()))?;
         let opstamp = self.stamper.stamp();
         let delete_operation = DeleteOperation {
@@ -778,6 +818,9 @@ impl<D: Document> IndexWriter<D> {
         I: IntoIterator<Item = UserOperation<D>>,
         I::IntoIter: ExactSizeIterator,
     {
+        if !self.index_writer_status.is_alive() {
+            return Err(error_in_index_worker_thread("An index writer was killed."));
+        }
         let user_operations_it = user_operations.into_iter();
         let count = user_operations_it.len() as u64;
         if count == 0 {
@@ -2879,5 +2922,145 @@ mod tests {
             "Writer should reject options with too high memory size"
         );
         assert!(matches!(result, Err(TantivyError::InvalidArgument(_))));
+    }
+
+    mod prepare_commit_poisoning_tests {
+        use std::io;
+        use std::path::Path;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        use crate::directory::error::{DeleteError, OpenReadError, OpenWriteError};
+        use crate::directory::{
+            Directory, FileHandle, FileSlice, RamDirectory, WatchCallback, WatchHandle, WritePtr,
+        };
+        use crate::indexer::operation::UserOperation;
+        use crate::query::TermQuery;
+        use crate::schema::{IndexRecordOption, Schema, TEXT};
+        use crate::{Index, IndexSettings, Term};
+
+        #[derive(Clone, Debug)]
+        struct FailWritableDirectory {
+            inner: RamDirectory,
+            fail_open_write: Arc<AtomicBool>,
+        }
+
+        impl FailWritableDirectory {
+            fn new() -> Self {
+                Self {
+                    inner: RamDirectory::create(),
+                    fail_open_write: Arc::new(AtomicBool::new(false)),
+                }
+            }
+        }
+
+        impl Directory for FailWritableDirectory {
+            fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+                self.inner.get_file_handle(path)
+            }
+
+            fn open_read(&self, path: &Path) -> Result<FileSlice, OpenReadError> {
+                self.inner.open_read(path)
+            }
+
+            fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+                self.inner.delete(path)
+            }
+
+            fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+                self.inner.exists(path)
+            }
+
+            fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+                if self.fail_open_write.load(Ordering::SeqCst) {
+                    return Err(OpenWriteError::IoError {
+                        io_error: Arc::new(io::Error::other("injected open_write failure")),
+                        filepath: path.to_path_buf(),
+                    });
+                }
+                self.inner.open_write(path)
+            }
+
+            fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+                self.inner.atomic_read(path)
+            }
+
+            fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+                self.inner.atomic_write(path, data)
+            }
+
+            fn watch(&self, watch_callback: WatchCallback) -> crate::Result<WatchHandle> {
+                self.inner.watch(watch_callback)
+            }
+
+            fn sync_directory(&self) -> io::Result<()> {
+                self.inner.sync_directory()
+            }
+        }
+
+        #[test]
+        fn test_prepare_commit_worker_error_poisons_writer_no_silent_drop_and_rollback_recovers(
+        ) -> crate::Result<()> {
+            let mut schema_builder = Schema::builder();
+            let text = schema_builder.add_text_field("text", TEXT);
+            let dir = FailWritableDirectory::new();
+            let index = Index::create(
+                dir.clone(),
+                schema_builder.build(),
+                IndexSettings::default(),
+            )?;
+
+            let mut writer = index.writer_with_num_threads(2, 15_000_000 * 2)?;
+            writer.add_document(doc!(text => "initial"))?;
+            let c1 = writer.commit()?;
+
+            // Inject an I/O error into worker segment creation during commit.
+            dir.fail_open_write.store(true, Ordering::SeqCst);
+            for i in 0..10 {
+                let _ = writer.add_document(doc!(text => format!("doomed_{i}")));
+            }
+            let err = writer
+                .commit()
+                .expect_err("commit must fail when a worker encounters an I/O error");
+            assert!(
+                matches!(
+                    err,
+                    crate::TantivyError::OpenWriteError(_)
+                        | crate::TantivyError::IoError(_)
+                        | crate::TantivyError::ErrorInThread(_)
+                ),
+                "unexpected error variant: {err:?}"
+            );
+
+            // Re-enable writes on the directory: previously `prepare_commit()` had already called
+            // `recreate_document_channel()`, leaving a 0-worker writer with `is_alive() == true`
+            // that returned `Ok` while silently dropping 100% of docs (and deadlocking past 10k).
+            dir.fail_open_write.store(false, Ordering::SeqCst);
+            assert!(writer.add_document(doc!(text => "must_fail")).is_err());
+            assert!(writer.delete_all_documents().is_err());
+            assert!(writer
+                .delete_query(Box::new(TermQuery::new(
+                    Term::from_field_text(text, "initial"),
+                    IndexRecordOption::Basic,
+                )))
+                .is_err());
+            assert!(writer
+                .run(vec![UserOperation::Add(doc!(text => "must_fail"))])
+                .is_err());
+            assert!(writer.prepare_commit().is_err());
+            assert!(writer.commit().is_err());
+
+            // Rollback cleanly replaces the poisoned writer and restores healthy indexing.
+            writer.rollback()?;
+            for i in 0..10 {
+                writer.add_document(doc!(text => format!("recovered_{i}")))?;
+            }
+            let c2 = writer.commit()?;
+            assert!(c2 > c1);
+
+            let reader = index.reader()?;
+            assert_eq!(reader.searcher().num_docs(), 11);
+            Ok(())
+        }
     }
 }
