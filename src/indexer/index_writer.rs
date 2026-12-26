@@ -13,10 +13,9 @@ use crate::directory::{DirectoryLock, GarbageCollectionResult, TerminatingWrite}
 use crate::error::TantivyError;
 use crate::fastfield::write_alive_bitset;
 use crate::index::{Index, Segment, SegmentComponent, SegmentId, SegmentMeta, SegmentReader};
-use crate::indexer::delete_queue::{DeleteCursor, DeleteQueue};
+use crate::indexer::delete_queue::{DeleteCursor, DeleteQueue, PreparedUserOp};
 use crate::indexer::doc_opstamp_mapping::DocToOpstampMapping;
 use crate::indexer::index_writer_status::IndexWriterStatus;
-use crate::indexer::operation::DeleteOperation;
 use crate::indexer::stamper::Stamper;
 use crate::indexer::{MergePolicy, SegmentEntry, SegmentWriter};
 use crate::query::{EnableScoring, Query, TermQuery};
@@ -231,17 +230,24 @@ fn apply_deletes(
     delete_cursor: &mut DeleteCursor,
     doc_opstamps: &[Opstamp],
 ) -> crate::Result<Option<BitSet>> {
-    if delete_cursor.get().is_none() {
-        // if there are no delete operation in the queue, no need
-        // to even open the segment.
+    debug_assert!(!doc_opstamps.is_empty());
+    let (min_doc_opstamp, max_doc_opstamp) = doc_opstamps.iter().copied().fold(
+        (Opstamp::MAX, Opstamp::MIN),
+        |(min_op, max_op), op| (min_op.min(op), max_op.max(op)),
+    );
+
+    // Any delete with `opstamp <= min_doc_opstamp` cannot affect any document in this segment,
+    // because deletes only affect documents inserted strictly before them.
+    delete_cursor.skip_through(min_doc_opstamp);
+
+    if delete_cursor
+        .get()
+        .is_none_or(|op| op.opstamp > max_doc_opstamp)
+    {
+        // Either there are no pending deletes, or every pending delete is strictly after every
+        // document in this segment (so it can be evaluated later without `doc_opstamps`).
         return Ok(None);
     }
-
-    let max_doc_opstamp: Opstamp = doc_opstamps
-        .iter()
-        .cloned()
-        .max()
-        .expect("Empty DocOpstamp is forbidden");
 
     let segment_reader = SegmentReader::open(segment)?;
     let doc_to_opstamps = DocToOpstampMapping::WithMap(doc_opstamps);
@@ -418,7 +424,11 @@ impl<D: Document> IndexWriter<D> {
 
         let segment_updater = self.segment_updater.clone();
 
-        let mut delete_cursor = self.delete_queue.cursor();
+        // Keep the worker's base cursor at worker creation time instead of advancing it to
+        // `batch[0].opstamp`. Because `IndexWriter` is `Sync`, concurrent threads can enqueue
+        // documents out of opstamp order; `apply_deletes` advances each segment's cloned cursor
+        // using the true `min_doc_opstamp` across all documents in that segment.
+        let delete_cursor = self.delete_queue.cursor();
 
         let mem_budget = self.options.memory_budget_per_thread;
         let index = self.index.clone();
@@ -437,10 +447,7 @@ impl<D: Document> IndexWriter<D> {
                     //
                     // This is a valid guarantee as the peeked document now belongs to
                     // our local iterator.
-                    if let Some(batch) = document_iterator.peek() {
-                        assert!(!batch.is_empty());
-                        delete_cursor.skip_to(batch[0].opstamp);
-                    } else {
+                    if document_iterator.peek().is_none() {
                         // No more documents.
                         // It happens when there is a commit, or if the `IndexWriter`
                         // was dropped.
@@ -711,13 +718,7 @@ impl<D: Document> IndexWriter<D> {
     #[doc(hidden)]
     pub fn delete_query(&self, query: Box<dyn Query>) -> crate::Result<Opstamp> {
         let weight = query.weight(EnableScoring::disabled_from_schema(&self.index.schema()))?;
-        let opstamp = self.stamper.stamp();
-        let delete_operation = DeleteOperation {
-            opstamp,
-            target: weight,
-        };
-        self.delete_queue.push(delete_operation);
-        Ok(opstamp)
+        Ok(self.delete_queue.push_operation(&self.stamper, weight))
     }
 
     /// Returns the opstamp of the last successful commit.
@@ -779,32 +780,40 @@ impl<D: Document> IndexWriter<D> {
         I::IntoIter: ExactSizeIterator,
     {
         let user_operations_it = user_operations.into_iter();
-        let count = user_operations_it.len() as u64;
-        if count == 0 {
-            return Ok(self.stamper.stamp());
-        }
-        let (batch_opstamp, stamps) = self.get_batch_opstamps(count);
-
-        let mut adds = AddBatch::default();
-
-        for (user_op, opstamp) in user_operations_it.zip(stamps) {
+        let schema = self.index.schema();
+        let enable_scoring = EnableScoring::disabled_from_schema(&schema);
+        let mut prepared_ops = Vec::with_capacity(user_operations_it.len());
+        let mut has_deletes = false;
+        for user_op in user_operations_it {
             match user_op {
                 UserOperation::Delete(term) => {
                     let query = TermQuery::new(term, IndexRecordOption::Basic);
-                    let weight =
-                        query.weight(EnableScoring::disabled_from_schema(&self.index.schema()))?;
-                    let delete_operation = DeleteOperation {
-                        opstamp,
-                        target: weight,
-                    };
-                    self.delete_queue.push(delete_operation);
+                    let weight = query.weight(enable_scoring)?;
+                    has_deletes = true;
+                    prepared_ops.push(PreparedUserOp::Delete(weight));
                 }
                 UserOperation::Add(document) => {
-                    let add_operation = AddOperation { opstamp, document };
-                    adds.push(add_operation);
+                    prepared_ops.push(PreparedUserOp::Add(document));
                 }
             }
         }
+        let count = prepared_ops.len() as u64;
+        if count == 0 {
+            return Ok(self.stamper.stamp());
+        }
+
+        let (batch_opstamp, adds) = if has_deletes {
+            self.delete_queue.push_batch(&self.stamper, prepared_ops)
+        } else {
+            let (batch_opstamp, stamps) = self.get_batch_opstamps(count);
+            let mut adds = AddBatch::with_capacity(prepared_ops.len());
+            for (prepared_op, opstamp) in prepared_ops.into_iter().zip(stamps) {
+                if let PreparedUserOp::Add(document) = prepared_op {
+                    adds.push(AddOperation { opstamp, document });
+                }
+            }
+            (batch_opstamp, adds)
+        };
         self.send_add_documents_batch(adds)?;
         Ok(batch_opstamp)
     }
@@ -2879,5 +2888,171 @@ mod tests {
             "Writer should reject options with too high memory size"
         );
         assert!(matches!(result, Err(TantivyError::InvalidArgument(_))));
+    }
+
+    mod concurrent_delete_linearizability_tests {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        use crate::indexer::operation::UserOperation;
+        use crate::schema::{Schema, FAST, INDEXED, STORED, STRING};
+        use crate::{Index, Opstamp, Term};
+
+        #[test]
+        fn test_concurrent_add_delete_and_run_linearizable() -> crate::Result<()> {
+            #[derive(Debug)]
+            enum LoggedOp {
+                Add {
+                    opstamp: Opstamp,
+                    key: u64,
+                    seq: u64,
+                },
+                DeleteKey {
+                    opstamp: Opstamp,
+                    key: u64,
+                },
+            }
+
+            let mut schema_builder = Schema::builder();
+            let key_field = schema_builder.add_u64_field("key", INDEXED | FAST);
+            let seq_field = schema_builder.add_u64_field("seq", FAST);
+            let index = Index::create_in_ram(schema_builder.build());
+
+            let writer = Arc::new(index.writer_with_num_threads(4, 15_000_000 * 4)?);
+            let log: Arc<Mutex<Vec<LoggedOp>>> = Arc::new(Mutex::new(Vec::new()));
+
+            let num_threads = 4u64;
+            let ops_per_thread = 200u64;
+            let mut handles = Vec::new();
+            for tid in 0..num_threads {
+                let writer = Arc::clone(&writer);
+                let log = Arc::clone(&log);
+                handles.push(thread::spawn(move || {
+                    for step in 0..ops_per_thread {
+                        let key = (tid * 3 + step) % 12;
+                        let seq = tid * 10_000 + step;
+                        match step % 12 {
+                            0..=5 => {
+                                let op = writer
+                                    .add_document(doc!(key_field => key, seq_field => seq))
+                                    .unwrap();
+                                log.lock().unwrap().push(LoggedOp::Add {
+                                    opstamp: op,
+                                    key,
+                                    seq,
+                                });
+                            }
+                            6..=8 => {
+                                let op = writer.delete_term(Term::from_field_u64(key_field, key));
+                                log.lock()
+                                    .unwrap()
+                                    .push(LoggedOp::DeleteKey { opstamp: op, key });
+                            }
+                            _ => {
+                                // Atomic batch: delete(key) at batch_op - 2, add(key, seq) at
+                                // batch_op - 1.
+                                let batch_op = writer
+                                    .run(vec![
+                                        UserOperation::Delete(Term::from_field_u64(key_field, key)),
+                                        UserOperation::Add(
+                                            doc!(key_field => key, seq_field => seq),
+                                        ),
+                                    ])
+                                    .unwrap();
+                                let mut guard = log.lock().unwrap();
+                                guard.push(LoggedOp::DeleteKey {
+                                    opstamp: batch_op - 2,
+                                    key,
+                                });
+                                guard.push(LoggedOp::Add {
+                                    opstamp: batch_op - 1,
+                                    key,
+                                    seq,
+                                });
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            let mut writer = Arc::try_unwrap(writer)
+                .ok()
+                .expect("all producer threads joined");
+            writer.commit()?;
+
+            let ops = log.lock().unwrap();
+            let mut max_delete_for_key: HashMap<u64, Opstamp> = HashMap::new();
+            for op in ops.iter() {
+                if let LoggedOp::DeleteKey { opstamp, key } = op {
+                    max_delete_for_key
+                        .entry(*key)
+                        .and_modify(|cur| *cur = (*cur).max(*opstamp))
+                        .or_insert(*opstamp);
+                }
+            }
+            let mut expected_seqs: Vec<u64> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    LoggedOp::Add { opstamp, key, seq } => {
+                        let deleted_by_key = max_delete_for_key
+                            .get(key)
+                            .is_some_and(|del_op| *opstamp < *del_op);
+                        if !deleted_by_key {
+                            Some(*seq)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+                .collect();
+            expected_seqs.sort_unstable();
+
+            let reader = index.reader()?;
+            let searcher = reader.searcher();
+            let mut actual_seqs = Vec::new();
+            for seg_reader in searcher.segment_readers() {
+                let seq_col = seg_reader.fast_fields().u64("seq")?;
+                for doc_id in seg_reader.doc_ids_alive() {
+                    actual_seqs.push(seq_col.first(doc_id).unwrap());
+                }
+            }
+            actual_seqs.sort_unstable();
+
+            assert_eq!(actual_seqs, expected_seqs);
+            Ok(())
+        }
+
+        #[test]
+        fn test_run_atomicity_on_invalid_delete_no_partial_side_effects() -> crate::Result<()> {
+            let mut schema_builder = Schema::builder();
+            let indexed_field = schema_builder.add_text_field("indexed", STRING);
+            let stored_only_field = schema_builder.add_text_field("stored_only", STORED);
+            let index = Index::create_in_ram(schema_builder.build());
+
+            let mut writer = index.writer_for_tests()?;
+            writer.add_document(doc!(indexed_field => "keep"))?;
+            writer.commit()?;
+
+            let res = writer.run(vec![
+                UserOperation::Delete(Term::from_field_text(indexed_field, "keep")),
+                UserOperation::Delete(Term::from_field_text(stored_only_field, "invalid")),
+            ]);
+            assert!(res.is_err());
+
+            writer.commit()?;
+            let reader = index.reader()?;
+            assert_eq!(
+                reader
+                    .searcher()
+                    .doc_freq(&Term::from_field_text(indexed_field, "keep"))?,
+                1
+            );
+            Ok(())
+        }
     }
 }

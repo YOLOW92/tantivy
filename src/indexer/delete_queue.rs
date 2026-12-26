@@ -1,8 +1,19 @@
-use std::ops::DerefMut;
+use std::ops::{DerefMut, Range};
 use std::sync::{Arc, RwLock, Weak};
 
-use super::operation::DeleteOperation;
+use super::operation::{AddOperation, DeleteOperation};
+use super::stamper::Stamper;
+use super::AddBatch;
+use crate::query::Weight;
+use crate::schema::document::Document;
 use crate::Opstamp;
+
+/// Pre-validated user operation for [`super::IndexWriter::run`], allowing query weights to be
+/// compiled before acquiring the `DeleteQueue` lock or consuming opstamps.
+pub(crate) enum PreparedUserOp<D> {
+    Add(D),
+    Delete(Box<dyn Weight>),
+}
 
 /// The DeleteQueue is similar in conceptually to a multiple
 /// consumer single producer broadcast channel.
@@ -70,13 +81,49 @@ impl DeleteQueue {
         }
     }
 
-    /// Appends a new delete operations.
-    pub fn push(&self, delete_operation: DeleteOperation) {
-        self.inner
+    /// Atomically stamps and enqueues a query-based delete operation.
+    ///
+    /// Holding the write lock across `stamper.stamp()` and `push` guarantees:
+    /// 1. Concurrent delete operations are enqueued in strict opstamp order.
+    /// 2. Any consumer that observes an opstamp `T > op` (from `add_document`, `prepare_commit`,
+    ///    etc.) and subsequently flushes `DeleteQueue` is guaranteed to observe `op`.
+    pub(crate) fn push_operation(&self, stamper: &Stamper, target: Box<dyn Weight>) -> Opstamp {
+        let mut wlock = self
+            .inner
             .write()
-            .expect("Failed to acquire write lock on delete queue writer")
-            .writer
-            .push(delete_operation);
+            .expect("Failed to acquire write lock on delete queue writer");
+        let opstamp = stamper.stamp();
+        wlock.writer.push(DeleteOperation { opstamp, target });
+        opstamp
+    }
+
+    /// Atomically stamps a batch of pre-validated user operations that contains at least one
+    /// delete, enqueuing every delete under the write lock before releasing it and returning
+    /// `(batch_opstamp, adds)`.
+    pub(crate) fn push_batch<D: Document>(
+        &self,
+        stamper: &Stamper,
+        prepared_ops: Vec<PreparedUserOp<D>>,
+    ) -> (Opstamp, AddBatch<D>) {
+        let count = prepared_ops.len() as u64;
+        let mut wlock = self
+            .inner
+            .write()
+            .expect("Failed to acquire write lock on delete queue writer");
+        let Range { start, end } = stamper.stamps(count + 1u64);
+        let batch_opstamp = end - 1;
+        let mut adds = AddBatch::default();
+        for (prepared_op, opstamp) in prepared_ops.into_iter().zip(start..batch_opstamp) {
+            match prepared_op {
+                PreparedUserOp::Delete(target) => {
+                    wlock.writer.push(DeleteOperation { opstamp, target });
+                }
+                PreparedUserOp::Add(document) => {
+                    adds.push(AddOperation { opstamp, document });
+                }
+            }
+        }
+        (batch_opstamp, adds)
     }
 
     // DeleteQueue is a linked list of blocks of
@@ -176,21 +223,35 @@ pub struct DeleteCursor {
 }
 
 impl DeleteCursor {
-    /// Skips operations and position it so that
-    /// - either all of the delete operation currently in the queue are consume and the next get
-    ///   will return `None`.
-    /// - the next get will return the first operation with an `opstamp >= target_opstamp`.
-    pub fn skip_to(&mut self, target_opstamp: Opstamp) {
-        // TODO Can be optimize as we work with block.
-        while self.is_behind_opstamp(target_opstamp) {
-            self.advance();
+    /// Skips operations matching `predicate` (which must be monotonic: true for a prefix, false
+    /// for the suffix) across blocks using block-level jumps and binary search.
+    fn skip_while(&mut self, predicate: impl Fn(Opstamp) -> bool) {
+        while self.load_block_if_required() {
+            let remaining = &self.block.operations[self.pos..];
+            if predicate(remaining.last().expect("block is non-empty").opstamp) {
+                self.pos = self.block.operations.len();
+            } else {
+                self.pos += remaining.partition_point(|op| predicate(op.opstamp));
+                break;
+            }
         }
     }
 
-    fn is_behind_opstamp(&mut self, target_opstamp: Opstamp) -> bool {
-        self.get()
-            .map(|operation| operation.opstamp < target_opstamp)
-            .unwrap_or(false)
+    /// Skips operations and positions the cursor so that:
+    /// - either all of the delete operations currently in the queue are consumed and the next get
+    ///   will return `None`,
+    /// - or the next get will return the first operation with an `opstamp >= target_opstamp`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn skip_to(&mut self, target_opstamp: Opstamp) {
+        self.skip_while(|opstamp| opstamp < target_opstamp);
+    }
+
+    /// Skips operations and positions the cursor so that:
+    /// - either all of the delete operations currently in the queue are consumed and the next get
+    ///   will return `None`,
+    /// - or the next get will return the first operation with an `opstamp > target_opstamp`.
+    pub(crate) fn skip_through(&mut self, target_opstamp: Opstamp) {
+        self.skip_while(|opstamp| opstamp <= target_opstamp);
     }
 
     /// If the current block has been entirely
@@ -243,8 +304,9 @@ impl DeleteCursor {
 #[cfg(test)]
 mod tests {
 
-    use super::{DeleteOperation, DeleteQueue};
+    use super::DeleteQueue;
     use crate::index::SegmentReader;
+    use crate::indexer::stamper::Stamper;
     use crate::query::{Explanation, Scorer, Weight};
     use crate::{DocId, Score};
 
@@ -262,14 +324,16 @@ mod tests {
     #[test]
     fn test_deletequeue() {
         let delete_queue = DeleteQueue::default();
+        let stamper = Stamper::new(1);
 
-        let make_op = |i: usize| DeleteOperation {
-            opstamp: i as u64,
-            target: Box::new(DummyWeight),
-        };
-
-        delete_queue.push(make_op(1));
-        delete_queue.push(make_op(2));
+        assert_eq!(
+            delete_queue.push_operation(&stamper, Box::new(DummyWeight)),
+            1
+        );
+        assert_eq!(
+            delete_queue.push_operation(&stamper, Box::new(DummyWeight)),
+            2
+        );
 
         let snapshot = delete_queue.cursor();
         {
@@ -283,7 +347,10 @@ mod tests {
 
             let mut snapshot2 = delete_queue.cursor();
             assert!(snapshot2.get().is_none());
-            delete_queue.push(make_op(3));
+            assert_eq!(
+                delete_queue.push_operation(&stamper, Box::new(DummyWeight)),
+                3
+            );
             assert_eq!(snapshot2.get().unwrap().opstamp, 3);
             assert_eq!(operations_it.get().unwrap().opstamp, 3);
             assert_eq!(operations_it.get().unwrap().opstamp, 3);
@@ -301,5 +368,52 @@ mod tests {
             operations_it.advance();
             assert!(operations_it.get().is_none());
         }
+    }
+
+    #[test]
+    fn test_deletequeue_skip_across_blocks() {
+        let delete_queue = DeleteQueue::default();
+        let stamper = Stamper::new(1);
+        let base_cursor = delete_queue.cursor();
+
+        // Block 1: opstamps 1, 2
+        assert_eq!(
+            delete_queue.push_operation(&stamper, Box::new(DummyWeight)),
+            1
+        );
+        assert_eq!(
+            delete_queue.push_operation(&stamper, Box::new(DummyWeight)),
+            2
+        );
+        let mut flusher = base_cursor.clone();
+        assert_eq!(flusher.get().unwrap().opstamp, 1);
+
+        // Block 2: opstamps 3, 4, 5
+        for expected in 3..=5 {
+            assert_eq!(
+                delete_queue.push_operation(&stamper, Box::new(DummyWeight)),
+                expected
+            );
+        }
+
+        let mut c1 = base_cursor.clone();
+        c1.skip_to(2);
+        assert_eq!(c1.get().unwrap().opstamp, 2);
+
+        let mut c2 = base_cursor.clone();
+        c2.skip_through(2);
+        assert_eq!(c2.get().unwrap().opstamp, 3);
+
+        let mut c3 = base_cursor.clone();
+        c3.skip_through(4);
+        assert_eq!(c3.get().unwrap().opstamp, 5);
+
+        let mut c4 = base_cursor.clone();
+        c4.skip_through(5);
+        assert!(c4.get().is_none());
+
+        let mut c5 = base_cursor;
+        c5.skip_through(u64::MAX);
+        assert!(c5.get().is_none());
     }
 }
