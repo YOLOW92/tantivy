@@ -13,7 +13,7 @@ use crate::directory::{DirectoryLock, GarbageCollectionResult, TerminatingWrite}
 use crate::error::TantivyError;
 use crate::fastfield::write_alive_bitset;
 use crate::index::{Index, Segment, SegmentComponent, SegmentId, SegmentMeta, SegmentReader};
-use crate::indexer::delete_queue::{DeleteCursor, DeleteQueue};
+use crate::indexer::delete_queue::{DeleteCursor, DeleteQueue, QueuedDelete};
 use crate::indexer::doc_opstamp_mapping::DocToOpstampMapping;
 use crate::indexer::index_writer_status::IndexWriterStatus;
 use crate::indexer::operation::DeleteOperation;
@@ -89,34 +89,60 @@ pub struct IndexWriter<D: Document = TantivyDocument> {
     delete_queue: DeleteQueue,
 
     stamper: Stamper,
-    committed_opstamp: Opstamp,
 }
 
 fn compute_deleted_bitset(
     alive_bitset: &mut BitSet,
-    segment_reader: &SegmentReader,
+    segment: &Segment,
+    segment_reader: &mut Option<SegmentReader>,
     delete_cursor: &mut DeleteCursor,
     doc_opstamps: &DocToOpstampMapping,
     target_opstamp: Opstamp,
 ) -> crate::Result<bool> {
     let mut might_have_changed = false;
-    while let Some(delete_op) = delete_cursor.get() {
-        if delete_op.opstamp > target_opstamp {
+    while let Some(queued_delete) = delete_cursor.get() {
+        let delete_opstamp = queued_delete.opstamp();
+        if delete_opstamp > target_opstamp {
             break;
         }
 
         // A delete operation should only affect
         // document that were inserted before it.
-        delete_op
-            .target
-            .for_each_no_score(segment_reader, &mut |docs_matching_delete_query| {
-                for doc_matching_delete_query in docs_matching_delete_query.iter().cloned() {
-                    if doc_opstamps.is_deleted(doc_matching_delete_query, delete_op.opstamp) {
-                        alive_bitset.remove(doc_matching_delete_query);
-                        might_have_changed = true;
+        match queued_delete {
+            QueuedDelete::Operation(delete_op) => {
+                let reader = match segment_reader.as_ref() {
+                    Some(reader) => reader,
+                    None => segment_reader.insert(SegmentReader::open(segment)?),
+                };
+                delete_op
+                    .target
+                    .for_each_no_score(reader, &mut |docs_matching_delete_query| {
+                        for doc_matching_delete_query in docs_matching_delete_query.iter().cloned()
+                        {
+                            if doc_opstamps.is_deleted(doc_matching_delete_query, delete_opstamp) {
+                                alive_bitset.remove(doc_matching_delete_query);
+                                might_have_changed = true;
+                            }
+                        }
+                    })?;
+            }
+            QueuedDelete::All(_) => match doc_opstamps {
+                DocToOpstampMapping::WithMap(opstamps) => {
+                    for (doc_id, &doc_opstamp) in opstamps.iter().enumerate() {
+                        if doc_opstamp < delete_opstamp {
+                            alive_bitset.remove(doc_id as u32);
+                            might_have_changed = true;
+                        }
                     }
                 }
-            })?;
+                DocToOpstampMapping::None => {
+                    alive_bitset.clear();
+                    might_have_changed = true;
+                    delete_cursor.skip_through(target_opstamp);
+                    break;
+                }
+            },
+        }
         delete_cursor.advance();
     }
     Ok(might_have_changed)
@@ -129,52 +155,119 @@ fn compute_deleted_bitset(
 /// For instance, there was no delete operation between the state of the `segment_entry` and
 /// the `target_opstamp`, `segment_entry` is not updated.
 pub fn advance_deletes(
-    mut segment: Segment,
+    segment: Segment,
     segment_entry: &mut SegmentEntry,
     target_opstamp: Opstamp,
 ) -> crate::Result<()> {
+    advance_deletes_inner(segment, segment_entry, target_opstamp, true)
+}
+
+pub(crate) fn advance_deletes_inner(
+    mut segment: Segment,
+    segment_entry: &mut SegmentEntry,
+    target_opstamp: Opstamp,
+    write_del_file_if_empty: bool,
+) -> crate::Result<()> {
     if segment_entry.meta().delete_opstamp() == Some(target_opstamp) {
         // We are already up-to-date here.
+        segment_entry.delete_cursor().skip_through(target_opstamp);
+        segment_entry.clear_alive_bitset();
         return Ok(());
     }
 
-    if segment_entry.alive_bitset().is_none() && segment_entry.delete_cursor().get().is_none() {
+    if segment.meta().num_docs() == 0 {
+        segment_entry.delete_cursor().skip_through(target_opstamp);
+        segment_entry.clear_alive_bitset();
+        return Ok(());
+    }
+
+    let has_pending_deletes = segment_entry
+        .delete_cursor()
+        .get()
+        .is_some_and(|op| op.opstamp() <= target_opstamp);
+
+    if segment_entry.alive_bitset().is_none() && !has_pending_deletes {
         // There has been no `DeleteOperation` between the segment status and `target_opstamp`.
         return Ok(());
     }
 
-    let segment_reader = SegmentReader::open(&segment)?;
+    // Fast path: if any `delete_all_documents()` barrier occurs at or before `target_opstamp`,
+    // every document in this already-finalized segment is deleted without opening `SegmentReader`.
+    if has_pending_deletes {
+        let mut peek_cursor = segment_entry.delete_cursor().clone();
+        let mut has_delete_all = false;
+        while let Some(op) = peek_cursor.get() {
+            if op.opstamp() > target_opstamp {
+                break;
+            }
+            if matches!(op, QueuedDelete::All(_)) {
+                has_delete_all = true;
+                break;
+            }
+            peek_cursor.advance();
+        }
+        if has_delete_all {
+            let max_doc = segment.meta().max_doc();
+            segment_entry.delete_cursor().skip_through(target_opstamp);
+            segment_entry.clear_alive_bitset();
+            if max_doc > segment.meta().num_deleted_docs() {
+                segment = segment.with_delete_meta(max_doc, target_opstamp);
+                if write_del_file_if_empty {
+                    let alive_bitset = BitSet::with_max_value(max_doc);
+                    let mut alive_doc_file = segment.open_write(SegmentComponent::Delete)?;
+                    write_alive_bitset(&alive_bitset, &mut alive_doc_file)?;
+                    alive_doc_file.terminate()?;
+                }
+            }
+            segment_entry.set_meta(segment.meta().clone());
+            return Ok(());
+        }
+    }
 
-    let max_doc = segment_reader.max_doc();
+    let max_doc = segment.meta().max_doc();
     let mut alive_bitset: BitSet = match segment_entry.alive_bitset() {
         Some(previous_alive_bitset) => (*previous_alive_bitset).clone(),
         None => BitSet::with_max_value_and_full(max_doc),
     };
 
     let num_deleted_docs_before = segment.meta().num_deleted_docs();
+    let mut segment_reader: Option<SegmentReader> = None;
 
-    compute_deleted_bitset(
-        &mut alive_bitset,
-        &segment_reader,
-        segment_entry.delete_cursor(),
-        &DocToOpstampMapping::None,
-        target_opstamp,
-    )?;
+    if has_pending_deletes {
+        compute_deleted_bitset(
+            &mut alive_bitset,
+            &segment,
+            &mut segment_reader,
+            segment_entry.delete_cursor(),
+            &DocToOpstampMapping::None,
+            target_opstamp,
+        )?;
+    }
 
-    if let Some(seg_alive_bitset) = segment_reader.alive_bitset() {
-        alive_bitset.intersect_update(seg_alive_bitset.bitset());
+    if segment.meta().delete_opstamp().is_some() {
+        let reader = match segment_reader.as_ref() {
+            Some(reader) => reader,
+            None => segment_reader.insert(SegmentReader::open(&segment)?),
+        };
+        if let Some(seg_alive_bitset) = reader.alive_bitset() {
+            alive_bitset.intersect_update(seg_alive_bitset.bitset());
+        }
     }
 
     let num_alive_docs: u32 = alive_bitset.len() as u32;
     let num_deleted_docs = max_doc - num_alive_docs;
     if num_deleted_docs > num_deleted_docs_before {
-        // There are new deletes. We need to write a new delete file.
+        // There are new deletes. We need to write a new delete file unless the segment became
+        // completely empty and the caller will discard empty segments.
         segment = segment.with_delete_meta(num_deleted_docs, target_opstamp);
-        let mut alive_doc_file = segment.open_write(SegmentComponent::Delete)?;
-        write_alive_bitset(&alive_bitset, &mut alive_doc_file)?;
-        alive_doc_file.terminate()?;
+        if num_alive_docs > 0 || write_del_file_if_empty {
+            let mut alive_doc_file = segment.open_write(SegmentComponent::Delete)?;
+            write_alive_bitset(&alive_bitset, &mut alive_doc_file)?;
+            alive_doc_file.terminate()?;
+        }
     }
 
+    segment_entry.clear_alive_bitset();
     segment_entry.set_meta(segment.meta().clone());
     Ok(())
 }
@@ -231,26 +324,30 @@ fn apply_deletes(
     delete_cursor: &mut DeleteCursor,
     doc_opstamps: &[Opstamp],
 ) -> crate::Result<Option<BitSet>> {
-    if delete_cursor.get().is_none() {
-        // if there are no delete operation in the queue, no need
-        // to even open the segment.
-        return Ok(None);
-    }
-
     let max_doc_opstamp: Opstamp = doc_opstamps
         .iter()
         .cloned()
         .max()
         .expect("Empty DocOpstamp is forbidden");
 
-    let segment_reader = SegmentReader::open(segment)?;
+    if delete_cursor
+        .get()
+        .is_none_or(|op| op.opstamp() > max_doc_opstamp)
+    {
+        // Either there are no pending deletes, or every pending delete is strictly after every
+        // document in this segment (so it can be evaluated later without `doc_opstamps`).
+        return Ok(None);
+    }
+
     let doc_to_opstamps = DocToOpstampMapping::WithMap(doc_opstamps);
 
     let max_doc = segment.meta().max_doc();
     let mut deleted_bitset = BitSet::with_max_value_and_full(max_doc);
+    let mut segment_reader = None;
     let may_have_deletes = compute_deleted_bitset(
         &mut deleted_bitset,
-        &segment_reader,
+        segment,
+        &mut segment_reader,
         delete_cursor,
         &doc_to_opstamps,
         max_doc_opstamp,
@@ -308,7 +405,7 @@ impl<D: Document> IndexWriter<D> {
 
         let current_opstamp = index.load_metas()?.opstamp;
 
-        let stamper = Stamper::new(current_opstamp);
+        let stamper = Stamper::new(current_opstamp.checked_add(1).expect("Opstamp overflow"));
 
         let segment_updater = SegmentUpdater::create(
             index.clone(),
@@ -331,7 +428,6 @@ impl<D: Document> IndexWriter<D> {
 
             delete_queue,
 
-            committed_opstamp: current_opstamp,
             stamper,
 
             worker_id: 0,
@@ -521,11 +617,7 @@ impl<D: Document> IndexWriter<D> {
     /// }
     /// ```
     pub fn delete_all_documents(&self) -> crate::Result<Opstamp> {
-        // Delete segments
-        self.segment_updater.remove_all_segments();
-        // Return new stamp - reverted stamp
-        self.stamper.revert(self.committed_opstamp);
-        Ok(self.committed_opstamp)
+        Ok(self.delete_queue.push_delete_all(&self.stamper))
     }
 
     /// Merges a given list of segments.
@@ -563,7 +655,7 @@ impl<D: Document> IndexWriter<D> {
     ///
     /// The opstamp at the last commit is returned.
     pub fn rollback(&mut self) -> crate::Result<Opstamp> {
-        debug!("Rolling back to opstamp {}", self.committed_opstamp);
+        debug!("Rolling back to opstamp {}", self.commit_opstamp());
         // marks the segment updater as killed. From now on, all
         // segment updates will be ignored.
         self.segment_updater.kill();
@@ -593,7 +685,7 @@ impl<D: Document> IndexWriter<D> {
             for _ in document_receiver {}
         }
 
-        Ok(self.committed_opstamp)
+        Ok(self.commit_opstamp())
     }
 
     /// Prepares a commit.
@@ -728,7 +820,7 @@ impl<D: Document> IndexWriter<D> {
     /// This is also the opstamp of the commit that is currently
     /// available for searchers.
     pub fn commit_opstamp(&self) -> Opstamp {
-        self.committed_opstamp
+        self.segment_updater.committed_opstamp()
     }
 
     /// Adds a document.
@@ -865,7 +957,8 @@ mod tests {
 
     #[test]
     fn test_operations_group() {
-        // an operations group with 2 items should cause 3 opstamps 0, 1, and 2.
+        // An initial index has committed opstamp 0, so a 2-item operations group receives
+        // opstamps 1, 2, and batch opstamp 3.
         let mut schema_builder = schema::Schema::builder();
         let text_field = schema_builder.add_text_field("text", TEXT);
         let index = Index::create_in_ram(schema_builder.build());
@@ -875,7 +968,7 @@ mod tests {
             UserOperation::Add(doc!(text_field=>"b")),
         ];
         let batch_opstamp1 = index_writer.run(operations).unwrap();
-        assert_eq!(batch_opstamp1, 2u64);
+        assert_eq!(batch_opstamp1, 3u64);
     }
 
     #[test]
@@ -978,10 +1071,10 @@ mod tests {
         let index_writer: IndexWriter = index.writer_for_tests().unwrap();
         let operations1 = vec![];
         let batch_opstamp1 = index_writer.run(operations1).unwrap();
-        assert_eq!(batch_opstamp1, 0u64);
+        assert_eq!(batch_opstamp1, 1u64);
         let operations2 = vec![];
         let batch_opstamp2 = index_writer.run(operations2).unwrap();
-        assert_eq!(batch_opstamp2, 1u64);
+        assert_eq!(batch_opstamp2, 2u64);
     }
 
     #[test]
@@ -1310,15 +1403,18 @@ mod tests {
         assert!(first_commit.is_ok());
         let first_commit_tstamp = first_commit.unwrap();
         assert!(first_commit_tstamp > add_tstamp);
+        assert_eq!(index_writer.commit_opstamp(), first_commit_tstamp);
 
-        // delete_all_documents the index
+        // delete_all_documents receives a strictly greater monotonic opstamp
         let clear_tstamp = index_writer.delete_all_documents().unwrap();
-        assert_eq!(clear_tstamp, add_tstamp);
+        assert!(clear_tstamp > first_commit_tstamp);
 
         // commit the clear command - now documents aren't available
         let second_commit = index_writer.commit();
         assert!(second_commit.is_ok());
         let second_commit_tstamp = second_commit.unwrap();
+        assert!(second_commit_tstamp > clear_tstamp);
+        assert_eq!(index_writer.commit_opstamp(), second_commit_tstamp);
 
         // add new documents again
         for _ in 0..100 {
@@ -1330,6 +1426,7 @@ mod tests {
         assert!(rollback.is_ok());
         let rollback_tstamp = rollback.unwrap();
         assert_eq!(rollback_tstamp, second_commit_tstamp);
+        assert_eq!(index_writer.commit_opstamp(), second_commit_tstamp);
 
         // working with an empty index == no documents
         let term_b = Term::from_field_text(text_field, "b");
@@ -1391,11 +1488,11 @@ mod tests {
 
         // clear but don't commit!
         let clear_tstamp = index_writer.delete_all_documents().unwrap();
-        // clear_tstamp should reset to before the last commit
-        assert!(clear_tstamp < commit_tstamp);
+        assert!(clear_tstamp > commit_tstamp);
 
-        // rollback
-        let _rollback_tstamp = index_writer.rollback().unwrap();
+        // rollback restores the last committed opstamp and documents
+        let rollback_tstamp = index_writer.rollback().unwrap();
+        assert_eq!(rollback_tstamp, commit_tstamp);
         // Find original docs in the index
         let term_a = Term::from_field_text(text_field, "a");
         // expect the document with that term to be in the index
@@ -2879,5 +2976,778 @@ mod tests {
             "Writer should reject options with too high memory size"
         );
         assert!(matches!(result, Err(TantivyError::InvalidArgument(_))));
+    }
+
+    mod opstamp_monotonic_delete_all_tests {
+        use std::collections::HashMap;
+        use std::io;
+        use std::path::Path;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use crossbeam_channel as channel;
+        use proptest::prelude::*;
+
+        use crate::directory::error::{DeleteError, OpenReadError, OpenWriteError};
+        use crate::directory::{
+            Directory, FileHandle, FileSlice, RamDirectory, WatchCallback, WatchHandle, WritePtr,
+        };
+        use crate::indexer::operation::UserOperation;
+        use crate::indexer::{NoMergePolicy, SingleSegmentIndexWriter};
+        use crate::query::{Query, TermQuery};
+        use crate::schema::{
+            IndexRecordOption, Schema, Value, FAST, INDEXED, STORED, STRING, TEXT,
+        };
+        use crate::{
+            Index, IndexSettings, IndexSortByField, IndexWriter, Order, ReloadPolicy,
+            TantivyDocument, Term,
+        };
+
+        type PauseHook = (channel::Sender<()>, channel::Receiver<()>);
+
+        #[derive(Clone, Debug)]
+        struct HookableDirectory {
+            inner: RamDirectory,
+            pause_on_write: Arc<Mutex<Option<PauseHook>>>,
+            open_read_count: Arc<AtomicUsize>,
+            del_write_count: Arc<AtomicUsize>,
+        }
+
+        impl HookableDirectory {
+            fn new() -> Self {
+                Self {
+                    inner: RamDirectory::create(),
+                    pause_on_write: Arc::new(Mutex::new(None)),
+                    open_read_count: Arc::new(AtomicUsize::new(0)),
+                    del_write_count: Arc::new(AtomicUsize::new(0)),
+                }
+            }
+
+            fn arm_pause_next_write(&self) -> (channel::Receiver<()>, channel::Sender<()>) {
+                let (entered_tx, entered_rx) = channel::bounded(1);
+                let (release_tx, release_rx) = channel::bounded(1);
+                *self.pause_on_write.lock().unwrap() = Some((entered_tx, release_rx));
+                (entered_rx, release_tx)
+            }
+        }
+
+        impl Directory for HookableDirectory {
+            fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+                self.inner.get_file_handle(path)
+            }
+
+            fn open_read(&self, path: &Path) -> Result<FileSlice, OpenReadError> {
+                self.open_read_count.fetch_add(1, Ordering::SeqCst);
+                self.inner.open_read(path)
+            }
+
+            fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+                self.inner.delete(path)
+            }
+
+            fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+                self.inner.exists(path)
+            }
+
+            fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+                if path.extension().and_then(|e| e.to_str()) == Some("del") {
+                    self.del_write_count.fetch_add(1, Ordering::SeqCst);
+                }
+                let pause_hook = self.pause_on_write.lock().unwrap().take();
+                if let Some((entered_tx, release_rx)) = pause_hook {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                self.inner.open_write(path)
+            }
+
+            fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+                self.inner.atomic_read(path)
+            }
+
+            fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+                self.inner.atomic_write(path, data)
+            }
+
+            fn watch(&self, watch_callback: WatchCallback) -> crate::Result<WatchHandle> {
+                self.inner.watch(watch_callback)
+            }
+
+            fn sync_directory(&self) -> io::Result<()> {
+                self.inner.sync_directory()
+            }
+        }
+
+        #[test]
+        fn test_reopen_writer_upsert_and_merge_issue_3186() -> crate::Result<()> {
+            let mut schema_builder = Schema::builder();
+            let id = schema_builder.add_text_field("id", STRING | STORED);
+            let ver = schema_builder.add_u64_field("ver", FAST | STORED);
+            let index = Index::create_in_ram(schema_builder.build());
+
+            {
+                let mut writer = index.writer_for_tests()?;
+                writer.set_merge_policy(Box::new(NoMergePolicy));
+                writer.add_document(doc!(id => "doc1", ver => 0u64))?;
+                writer.add_document(doc!(id => "anchor", ver => 0u64))?;
+                writer.commit()?;
+            }
+
+            let mut last_meta_opstamp = index.load_metas()?.opstamp;
+            for round in 1u64..=20u64 {
+                let mut writer = index.writer_for_tests()?;
+                writer.set_merge_policy(Box::new(NoMergePolicy));
+                assert_eq!(writer.commit_opstamp(), last_meta_opstamp);
+
+                let del_op = writer.delete_term(Term::from_field_text(id, "doc1"));
+                assert!(del_op > last_meta_opstamp);
+                let add_op = writer.add_document(doc!(id => "doc1", ver => round))?;
+                assert!(add_op > del_op);
+
+                let seg_ids = index.searchable_segment_ids()?;
+                if seg_ids.len() >= 2 {
+                    writer.merge(&seg_ids).wait()?;
+                }
+
+                let commit_op = writer.commit()?;
+                assert!(commit_op > add_op);
+                assert_eq!(writer.commit_opstamp(), commit_op);
+                last_meta_opstamp = index.load_metas()?.opstamp;
+                assert_eq!(last_meta_opstamp, commit_op);
+
+                let reader = index.reader()?;
+                let searcher = reader.searcher();
+                let mut doc1_versions = Vec::new();
+                for seg_reader in searcher.segment_readers() {
+                    let store = seg_reader.get_store_reader(1)?;
+                    for doc_id in seg_reader.doc_ids_alive() {
+                        let stored: TantivyDocument = store.get(doc_id)?;
+                        if stored.get_first(id).and_then(|v| v.as_str()) == Some("doc1") {
+                            doc1_versions
+                                .push(stored.get_first(ver).and_then(|v| v.as_u64()).unwrap());
+                        }
+                    }
+                }
+                assert_eq!(
+                    doc1_versions,
+                    vec![round],
+                    "duplicate or missing doc1 on round {round}"
+                );
+                assert_eq!(searcher.num_docs(), 2);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn test_reopen_writer_uncommitted_delete_not_committed_by_merge_and_rollback(
+        ) -> crate::Result<()> {
+            let mut schema_builder = Schema::builder();
+            let id = schema_builder.add_text_field("id", STRING);
+            let schema = schema_builder.build();
+
+            let index = Index::create_in_ram(schema.clone());
+            {
+                let mut writer = index.writer_for_tests()?;
+                writer.set_merge_policy(Box::new(NoMergePolicy));
+                writer.add_document(doc!(id => "keep"))?;
+                writer.commit()?;
+                writer.add_document(doc!(id => "target"))?;
+                writer.commit()?;
+            }
+            {
+                let mut writer: IndexWriter = index.writer_for_tests()?;
+                writer.set_merge_policy(Box::new(NoMergePolicy));
+                writer.delete_term(Term::from_field_text(id, "target"));
+                let seg_ids = index.searchable_segment_ids()?;
+                writer.merge(&seg_ids).wait()?;
+
+                let reader = index.reader()?;
+                assert_eq!(reader.searcher().num_docs(), 2);
+
+                writer.rollback()?;
+                reader.reload()?;
+                assert_eq!(reader.searcher().num_docs(), 2);
+            }
+
+            let single_index = Index::create_in_ram(schema);
+            let mut single_writer: SingleSegmentIndexWriter =
+                SingleSegmentIndexWriter::new(single_index, 15_000_000)?;
+            single_writer.add_document(doc!(id => "keep"))?;
+            single_writer.add_document(doc!(id => "target"))?;
+            let single_index = single_writer.finalize()?;
+            assert_eq!(single_index.load_metas()?.opstamp, 0);
+
+            let mut writer: IndexWriter = single_index.writer_for_tests()?;
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+            let del_op = writer.delete_term(Term::from_field_text(id, "target"));
+            assert!(del_op > 0);
+            let seg_ids = single_index.searchable_segment_ids()?;
+            writer.merge(&seg_ids).wait()?;
+
+            let reader = single_index.reader()?;
+            assert_eq!(
+                reader.searcher().num_docs(),
+                2,
+                "uncommitted delete on opstamp=0 index leaked into merge"
+            );
+            writer.rollback()?;
+            reader.reload()?;
+            assert_eq!(reader.searcher().num_docs(), 2);
+            Ok(())
+        }
+
+        #[test]
+        fn test_commit_opstamp_tracks_commits_aborts_rollbacks_and_reopen_issue_2666(
+        ) -> crate::Result<()> {
+            let mut schema_builder = Schema::builder();
+            let text = schema_builder.add_text_field("text", TEXT);
+            let index = Index::create_in_ram(schema_builder.build());
+
+            let last_commit;
+            {
+                let mut writer = index.writer_for_tests()?;
+                assert_eq!(writer.commit_opstamp(), 0);
+
+                let add1 = writer.add_document(doc!(text => "one"))?;
+                assert!(add1 > 0);
+                assert_eq!(writer.commit_opstamp(), 0);
+
+                let c1 = writer.commit()?;
+                assert!(c1 > add1);
+                assert_eq!(writer.commit_opstamp(), c1);
+                assert_eq!(index.load_metas()?.opstamp, c1);
+
+                writer.add_document(doc!(text => "aborted"))?;
+                let prepared = writer.prepare_commit()?;
+                assert!(prepared.opstamp() > c1);
+                let abort_stamp = prepared.abort()?;
+                assert_eq!(abort_stamp, c1);
+                assert_eq!(writer.commit_opstamp(), c1);
+
+                writer.add_document(doc!(text => "two"))?;
+                let prepared = writer.prepare_commit()?;
+                let expected_c2 = prepared.opstamp();
+                let c2 = prepared.commit_future().wait()?;
+                assert_eq!(c2, expected_c2);
+                assert!(c2 > c1);
+                assert_eq!(writer.commit_opstamp(), c2);
+                assert_eq!(index.load_metas()?.opstamp, c2);
+
+                let del_all = writer.delete_all_documents()?;
+                assert!(del_all > c2);
+                assert_eq!(writer.commit_opstamp(), c2);
+
+                let c3 = writer.commit()?;
+                assert!(c3 > del_all);
+                assert_eq!(writer.commit_opstamp(), c3);
+                assert_eq!(index.load_metas()?.opstamp, c3);
+                last_commit = c3;
+            }
+
+            let mut writer2 = index.writer_for_tests()?;
+            assert_eq!(writer2.commit_opstamp(), last_commit);
+            let next_add = writer2.add_document(doc!(text => "after reopen"))?;
+            assert!(next_add > last_commit);
+            let rb = writer2.rollback()?;
+            assert_eq!(rb, last_commit);
+            assert_eq!(writer2.commit_opstamp(), last_commit);
+            Ok(())
+        }
+
+        #[test]
+        fn test_delete_all_documents_no_ghost_deletes_and_monotonic_opstamp() -> crate::Result<()> {
+            let mut schema_builder = Schema::builder();
+            let text = schema_builder.add_text_field("text", STRING);
+            let index = Index::create_in_ram(schema_builder.build());
+            let mut writer = index.writer_for_tests()?;
+
+            writer.add_document(doc!(text => "a"))?;
+            let c1 = writer.commit()?;
+
+            let del_op = writer.delete_term(Term::from_field_text(text, "a"));
+            assert!(del_op > c1);
+            let clear_op = writer.delete_all_documents()?;
+            assert!(clear_op > del_op);
+            let c2 = writer.commit()?;
+            assert!(c2 > clear_op);
+            assert_eq!(index.load_metas()?.opstamp, c2);
+
+            let add_after = writer.add_document(doc!(text => "a"))?;
+            assert!(add_after > c2);
+            let c3 = writer.commit()?;
+            assert!(c3 > add_after);
+            assert_eq!(index.load_metas()?.opstamp, c3);
+
+            let reader = index.reader()?;
+            assert_eq!(
+                reader.searcher().doc_freq(&Term::from_field_text(text, "a"))?,
+                1,
+                "post-clear document was silently deleted by ghost pre-clear delete"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_delete_all_documents_zero_segment_io_on_commit() -> crate::Result<()> {
+            let mut schema_builder = Schema::builder();
+            let text = schema_builder.add_text_field("text", TEXT);
+            let dir = HookableDirectory::new();
+            let index = Index::create(
+                dir.clone(),
+                schema_builder.build(),
+                IndexSettings::default(),
+            )?;
+            let mut writer = index.writer_for_tests()?;
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+
+            for i in 0..3 {
+                writer.add_document(doc!(text => format!("doc_{i}")))?;
+                writer.commit()?;
+            }
+            assert_eq!(index.searchable_segment_ids()?.len(), 3);
+
+            dir.open_read_count.store(0, Ordering::SeqCst);
+            dir.del_write_count.store(0, Ordering::SeqCst);
+
+            writer.delete_term(Term::from_field_text(text, "doc_0"));
+            writer.delete_all_documents()?;
+            writer.commit()?;
+
+            assert_eq!(
+                dir.open_read_count.load(Ordering::SeqCst),
+                0,
+                "delete_all_documents() fast path should not open segments for reading"
+            );
+            assert_eq!(
+                dir.del_write_count.load(Ordering::SeqCst),
+                0,
+                "delete_all_documents() fast path should not write .del files"
+            );
+            assert!(index.searchable_segment_ids()?.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn test_delete_all_documents_deletes_buffered_uncommitted_docs_and_keeps_post_clear_docs(
+        ) -> crate::Result<()> {
+            for sort_by_id in [false, true] {
+                let mut schema_builder = Schema::builder();
+                let id = schema_builder.add_u64_field("id", FAST | INDEXED | STORED);
+                let tag = schema_builder.add_text_field("tag", STRING);
+                let settings = if sort_by_id {
+                    IndexSettings {
+                        sort_by_field: Some(IndexSortByField {
+                            field: "id".to_string(),
+                            order: Order::Desc,
+                        }),
+                        ..Default::default()
+                    }
+                } else {
+                    IndexSettings::default()
+                };
+                let index = Index::builder()
+                    .schema(schema_builder.build())
+                    .settings(settings)
+                    .create_in_ram()?;
+                let mut writer = index.writer_with_num_threads(4, 15_000_000 * 4)?;
+
+                for i in 0u64..20 {
+                    writer.add_document(doc!(id => i, tag => "committed"))?;
+                }
+                writer.commit()?;
+
+                for i in 20u64..70 {
+                    writer.add_document(doc!(id => i, tag => "pre_clear"))?;
+                }
+                writer.delete_all_documents()?;
+                for i in 70u64..120 {
+                    writer.add_document(doc!(id => i, tag => "post_clear"))?;
+                }
+                writer.commit()?;
+
+                let reader = index.reader()?;
+                let searcher = reader.searcher();
+                let count_tag = |val: &str| -> crate::Result<usize> {
+                    searcher.search(
+                        &TermQuery::new(Term::from_field_text(tag, val), IndexRecordOption::Basic),
+                        &crate::collector::Count,
+                    )
+                };
+                assert_eq!(count_tag("committed")?, 0);
+                assert_eq!(count_tag("pre_clear")?, 0);
+                assert_eq!(count_tag("post_clear")?, 50);
+                assert_eq!(searcher.num_docs(), 50);
+                for seg_meta in index.searchable_segment_metas()? {
+                    assert!(seg_meta.num_docs() > 0);
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn test_delete_all_documents_does_not_corrupt_concurrent_merge_before_commit(
+        ) -> crate::Result<()> {
+            let mut schema_builder = Schema::builder();
+            let text = schema_builder.add_text_field("text", STRING);
+            let index = Index::create_in_ram(schema_builder.build());
+            let mut writer = index.writer_for_tests()?;
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+
+            writer.add_document(doc!(text => "a"))?;
+            writer.commit()?;
+            writer.add_document(doc!(text => "b"))?;
+            writer.commit()?;
+            let seg_ids = index.searchable_segment_ids()?;
+            assert_eq!(seg_ids.len(), 2);
+
+            writer.delete_all_documents()?;
+            let merged_meta = writer
+                .merge(&seg_ids)
+                .wait()?
+                .expect("merged segment must still contain committed docs");
+            assert_eq!(merged_meta.num_docs(), 2);
+
+            let reader = index.reader()?;
+            assert_eq!(reader.searcher().num_docs(), 2);
+
+            writer.rollback()?;
+            reader.reload()?;
+            assert_eq!(reader.searcher().num_docs(), 2);
+
+            writer.delete_all_documents()?;
+            writer.commit()?;
+            reader.reload()?;
+            assert_eq!(reader.searcher().num_docs(), 0);
+            assert!(index.searchable_segment_ids()?.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn test_end_merge_updates_returned_meta_on_concurrent_committed_deletes(
+        ) -> crate::Result<()> {
+            // Case A: Partial committed delete while merge is in flight.
+            {
+                let mut schema_builder = Schema::builder();
+                let tag = schema_builder.add_text_field("tag", STRING);
+                let dir = HookableDirectory::new();
+                let index = Index::create(
+                    dir.clone(),
+                    schema_builder.build(),
+                    IndexSettings::default(),
+                )?;
+                let mut writer = index.writer_for_tests()?;
+                writer.set_merge_policy(Box::new(NoMergePolicy));
+
+                writer.add_document(doc!(tag => "delete_me"))?;
+                writer.add_document(doc!(tag => "keep_1"))?;
+                writer.commit()?;
+                writer.add_document(doc!(tag => "keep_2"))?;
+                writer.add_document(doc!(tag => "keep_3"))?;
+                writer.commit()?;
+
+                let seg_ids = index.searchable_segment_ids()?;
+                assert_eq!(seg_ids.len(), 2);
+
+                let (merge_entered_rx, allow_merge_finish_tx) = dir.arm_pause_next_write();
+                let merge_future = writer.merge(&seg_ids);
+                merge_entered_rx.recv().unwrap();
+
+                writer.delete_term(Term::from_field_text(tag, "delete_me"));
+                let new_commit_op = writer.commit()?;
+
+                allow_merge_finish_tx.send(()).unwrap();
+                let merged_meta = merge_future
+                    .wait()?
+                    .expect("merged segment should survive with 3 docs");
+                assert_eq!(merged_meta.max_doc(), 4);
+                assert_eq!(merged_meta.num_deleted_docs(), 1);
+                assert_eq!(merged_meta.num_docs(), 3);
+                assert_eq!(merged_meta.delete_opstamp(), Some(new_commit_op));
+
+                let reader = index.reader()?;
+                let searcher = reader.searcher();
+                assert_eq!(searcher.num_docs(), 3);
+                assert_eq!(
+                    searcher.search(
+                        &TermQuery::new(
+                            Term::from_field_text(tag, "delete_me"),
+                            IndexRecordOption::Basic,
+                        ),
+                        &crate::collector::Count,
+                    )?,
+                    0
+                );
+            }
+
+            // Case B: delete_all_documents() + commit() while merge is in flight.
+            {
+                let mut schema_builder = Schema::builder();
+                let tag = schema_builder.add_text_field("tag", STRING);
+                let dir = HookableDirectory::new();
+                let index = Index::create(
+                    dir.clone(),
+                    schema_builder.build(),
+                    IndexSettings::default(),
+                )?;
+                let mut writer = index.writer_for_tests()?;
+                writer.set_merge_policy(Box::new(NoMergePolicy));
+
+                writer.add_document(doc!(tag => "a"))?;
+                writer.commit()?;
+                writer.add_document(doc!(tag => "b"))?;
+                writer.commit()?;
+
+                let seg_ids = index.searchable_segment_ids()?;
+                let (merge_entered_rx, allow_merge_finish_tx) = dir.arm_pause_next_write();
+                let merge_future = writer.merge(&seg_ids);
+                merge_entered_rx.recv().unwrap();
+
+                writer.delete_all_documents()?;
+                writer.commit()?;
+
+                allow_merge_finish_tx.send(()).unwrap();
+                assert!(merge_future.wait().is_err());
+
+                let reader = index.reader()?;
+                assert_eq!(reader.searcher().num_docs(), 0);
+                assert!(index.searchable_segment_ids()?.is_empty());
+            }
+
+            // Case C: Uncommitted delete_all_documents() during merge keeps committed docs alive
+            // until commit().
+            {
+                let mut schema_builder = Schema::builder();
+                let tag = schema_builder.add_text_field("tag", STRING);
+                let dir = HookableDirectory::new();
+                let index = Index::create(
+                    dir.clone(),
+                    schema_builder.build(),
+                    IndexSettings::default(),
+                )?;
+                let mut writer = index.writer_for_tests()?;
+                writer.set_merge_policy(Box::new(NoMergePolicy));
+
+                writer.add_document(doc!(tag => "a"))?;
+                writer.commit()?;
+                writer.add_document(doc!(tag => "b"))?;
+                writer.commit()?;
+
+                let seg_ids = index.searchable_segment_ids()?;
+                let (merge_entered_rx, allow_merge_finish_tx) = dir.arm_pause_next_write();
+                let merge_future = writer.merge(&seg_ids);
+                merge_entered_rx.recv().unwrap();
+
+                writer.delete_all_documents()?;
+
+                allow_merge_finish_tx.send(()).unwrap();
+                let merged_meta = merge_future
+                    .wait()?
+                    .expect("uncommitted clear must not wipe merged segment");
+                assert_eq!(merged_meta.num_docs(), 2);
+
+                let reader = index.reader()?;
+                assert_eq!(reader.searcher().num_docs(), 2);
+
+                writer.commit()?;
+                reader.reload()?;
+                assert_eq!(reader.searcher().num_docs(), 0);
+                assert!(index.searchable_segment_ids()?.is_empty());
+            }
+
+            Ok(())
+        }
+
+        #[derive(Debug, Clone)]
+        enum StateMachineOp {
+            Add(u64),
+            DeleteTerm(u64),
+            DeleteQuery(u64),
+            DeleteAll,
+            RunBatch { del: u64, add: u64 },
+            Commit,
+            PrepareAndAbort,
+            Rollback,
+            Merge,
+            ReopenWriter,
+        }
+
+        fn state_machine_op_strategy() -> impl Strategy<Value = StateMachineOp> {
+            prop_oneof![
+                6 => (0u64..8).prop_map(StateMachineOp::Add),
+                3 => (0u64..8).prop_map(StateMachineOp::DeleteTerm),
+                2 => (0u64..8).prop_map(StateMachineOp::DeleteQuery),
+                1 => Just(StateMachineOp::DeleteAll),
+                3 => (0u64..8, 0u64..8).prop_map(|(del, add)| StateMachineOp::RunBatch { del, add }),
+                3 => Just(StateMachineOp::Commit),
+                1 => Just(StateMachineOp::PrepareAndAbort),
+                1 => Just(StateMachineOp::Rollback),
+                2 => Just(StateMachineOp::Merge),
+                2 => Just(StateMachineOp::ReopenWriter),
+            ]
+        }
+
+        fn run_state_machine(ops: &[StateMachineOp], sort_index: bool) -> crate::Result<()> {
+            let mut schema_builder = Schema::builder();
+            let id_field = schema_builder.add_u64_field("id", INDEXED | FAST);
+            let settings = if sort_index {
+                IndexSettings {
+                    sort_by_field: Some(IndexSortByField {
+                        field: "id".to_string(),
+                        order: Order::Desc,
+                    }),
+                    ..Default::default()
+                }
+            } else {
+                IndexSettings::default()
+            };
+            let index = Index::builder()
+                .schema(schema_builder.build())
+                .settings(settings)
+                .create_in_ram()?;
+            let reader = index
+                .reader_builder()
+                .reload_policy(ReloadPolicy::Manual)
+                .try_into()?;
+
+            let mut writer: IndexWriter = index.writer_for_tests()?;
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+
+            let mut committed_counts: HashMap<u64, usize> = HashMap::new();
+            let mut pending_counts: HashMap<u64, usize> = HashMap::new();
+            let mut last_committed_opstamp = 0u64;
+            let mut last_issued_opstamp = 0u64;
+
+            let assert_committed_matches = |reader: &crate::IndexReader,
+                                            expected: &HashMap<u64, usize>|
+             -> crate::Result<()> {
+                reader.reload()?;
+                let searcher = reader.searcher();
+                let mut actual: HashMap<u64, usize> = HashMap::new();
+                for seg_reader in searcher.segment_readers() {
+                    let col = seg_reader.fast_fields().u64("id")?;
+                    for doc_id in seg_reader.doc_ids_alive() {
+                        let id = col.first(doc_id).unwrap();
+                        *actual.entry(id).or_insert(0) += 1;
+                    }
+                }
+                assert_eq!(&actual, expected);
+                Ok(())
+            };
+
+            for op in ops {
+                match *op {
+                    StateMachineOp::Add(id) => {
+                        let stamp = writer.add_document(doc!(id_field => id))?;
+                        assert!(stamp > last_issued_opstamp);
+                        last_issued_opstamp = stamp;
+                        *pending_counts.entry(id).or_insert(0) += 1;
+                    }
+                    StateMachineOp::DeleteTerm(id) => {
+                        let stamp = writer.delete_term(Term::from_field_u64(id_field, id));
+                        assert!(stamp > last_issued_opstamp);
+                        last_issued_opstamp = stamp;
+                        pending_counts.remove(&id);
+                    }
+                    StateMachineOp::DeleteQuery(id) => {
+                        let query: Box<dyn Query> = Box::new(TermQuery::new(
+                            Term::from_field_u64(id_field, id),
+                            IndexRecordOption::Basic,
+                        ));
+                        let stamp = writer.delete_query(query)?;
+                        assert!(stamp > last_issued_opstamp);
+                        last_issued_opstamp = stamp;
+                        pending_counts.remove(&id);
+                    }
+                    StateMachineOp::DeleteAll => {
+                        let stamp = writer.delete_all_documents()?;
+                        assert!(stamp > last_issued_opstamp);
+                        last_issued_opstamp = stamp;
+                        pending_counts.clear();
+                    }
+                    StateMachineOp::RunBatch { del, add } => {
+                        let stamp = writer.run(vec![
+                            UserOperation::Delete(Term::from_field_u64(id_field, del)),
+                            UserOperation::Add(doc!(id_field => add)),
+                        ])?;
+                        assert!(stamp > last_issued_opstamp);
+                        last_issued_opstamp = stamp;
+                        pending_counts.remove(&del);
+                        *pending_counts.entry(add).or_insert(0) += 1;
+                    }
+                    StateMachineOp::Commit => {
+                        let stamp = writer.commit()?;
+                        assert!(stamp > last_issued_opstamp);
+                        assert!(stamp > last_committed_opstamp);
+                        last_issued_opstamp = stamp;
+                        last_committed_opstamp = stamp;
+                        assert_eq!(writer.commit_opstamp(), stamp);
+                        assert_eq!(index.load_metas()?.opstamp, stamp);
+                        committed_counts = pending_counts.clone();
+                        assert_committed_matches(&reader, &committed_counts)?;
+                    }
+                    StateMachineOp::PrepareAndAbort => {
+                        let prepared = writer.prepare_commit()?;
+                        assert!(prepared.opstamp() > last_issued_opstamp);
+                        let rb_stamp = prepared.abort()?;
+                        assert_eq!(rb_stamp, last_committed_opstamp);
+                        assert_eq!(writer.commit_opstamp(), last_committed_opstamp);
+                        last_issued_opstamp = last_committed_opstamp;
+                        pending_counts = committed_counts.clone();
+                        assert_committed_matches(&reader, &committed_counts)?;
+                    }
+                    StateMachineOp::Rollback => {
+                        let rb_stamp = writer.rollback()?;
+                        assert_eq!(rb_stamp, last_committed_opstamp);
+                        assert_eq!(writer.commit_opstamp(), last_committed_opstamp);
+                        last_issued_opstamp = last_committed_opstamp;
+                        pending_counts = committed_counts.clone();
+                        assert_committed_matches(&reader, &committed_counts)?;
+                    }
+                    StateMachineOp::Merge => {
+                        let seg_ids = index.searchable_segment_ids()?;
+                        if !seg_ids.is_empty() {
+                            writer.merge(&seg_ids).wait()?;
+                        }
+                        assert_eq!(writer.commit_opstamp(), last_committed_opstamp);
+                        assert_eq!(index.load_metas()?.opstamp, last_committed_opstamp);
+                        assert_committed_matches(&reader, &committed_counts)?;
+                    }
+                    StateMachineOp::ReopenWriter => {
+                        drop(writer);
+                        writer = index.writer_for_tests()?;
+                        writer.set_merge_policy(Box::new(NoMergePolicy));
+                        assert_eq!(writer.commit_opstamp(), last_committed_opstamp);
+                        last_issued_opstamp = last_committed_opstamp;
+                        pending_counts = committed_counts.clone();
+                        assert_committed_matches(&reader, &committed_counts)?;
+                    }
+                }
+            }
+
+            let final_stamp = writer.commit()?;
+            assert!(final_stamp > last_committed_opstamp);
+            assert_eq!(writer.commit_opstamp(), final_stamp);
+            committed_counts = pending_counts;
+            assert_committed_matches(&reader, &committed_counts)?;
+            Ok(())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(30))]
+
+            #[test]
+            fn test_transactional_opstamp_state_machine_unsorted(
+                ops in proptest::collection::vec(state_machine_op_strategy(), 1..40)
+            ) {
+                run_state_machine(&ops, false).unwrap();
+            }
+
+            #[test]
+            fn test_transactional_opstamp_state_machine_sorted(
+                ops in proptest::collection::vec(state_machine_op_strategy(), 1..40)
+            ) {
+                run_state_machine(&ops, true).unwrap();
+            }
+        }
     }
 }

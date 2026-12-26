@@ -17,7 +17,7 @@ use crate::index::{
     list_segment_files, Index, IndexMeta, IndexSettings, Segment, SegmentId, SegmentMeta,
 };
 use crate::indexer::delete_queue::DeleteCursor;
-use crate::indexer::index_writer::advance_deletes;
+use crate::indexer::index_writer::advance_deletes_inner;
 use crate::indexer::merge_operation::MergeOperationInventory;
 use crate::indexer::merger::IndexMerger;
 use crate::indexer::segment_manager::SegmentsStatus;
@@ -95,21 +95,28 @@ fn merge(
         return Ok(None);
     }
 
-    // first we need to apply deletes to our segment.
-    let merged_segment = index.new_segment();
-
-    // First we apply all of the delete to the merged segment, up to the target opstamp.
+    // First we apply all of the deletes to the merged segments, up to the target opstamp.
     for segment_entry in &mut segment_entries {
         let segment = index.segment(segment_entry.meta().clone());
-        advance_deletes(segment, segment_entry, target_opstamp)?;
+        advance_deletes_inner(segment, segment_entry, target_opstamp, false)?;
+        debug_assert!(segment_entry
+            .delete_cursor()
+            .get()
+            .is_none_or(|op| op.opstamp() > target_opstamp));
     }
 
     let delete_cursor = segment_entries[0].delete_cursor().clone();
 
     let segments: Vec<Segment> = segment_entries
         .iter()
+        .filter(|segment_entry| segment_entry.meta().num_docs() > 0)
         .map(|segment_entry| index.segment(segment_entry.meta().clone()))
         .collect();
+    if segments.is_empty() {
+        return Ok(None);
+    }
+
+    let merged_segment = index.new_segment();
 
     // An IndexMerger is like a "view" of our merged segments.
     let merger: IndexMerger =
@@ -376,11 +383,6 @@ impl SegmentUpdater {
         })
     }
 
-    /// Orders `SegmentManager` to remove all segments
-    pub(crate) fn remove_all_segments(&self) {
-        self.segment_manager.remove_all_segments();
-    }
-
     pub fn kill(&mut self) {
         self.killed.store(true, Ordering::Release);
     }
@@ -391,14 +393,15 @@ impl SegmentUpdater {
 
     /// Apply deletes up to the target opstamp to all segments.
     ///
-    /// The method returns copies of the segment entries,
+    /// The method returns copies of the non-empty segment entries,
     /// updated with the delete information.
     fn purge_deletes(&self, target_opstamp: Opstamp) -> crate::Result<Vec<SegmentEntry>> {
         let mut segment_entries = self.segment_manager.segment_entries();
         for segment_entry in &mut segment_entries {
             let segment = self.index.segment(segment_entry.meta().clone());
-            advance_deletes(segment, segment_entry, target_opstamp)?;
+            advance_deletes_inner(segment, segment_entry, target_opstamp, false)?;
         }
+        segment_entries.retain(|segment_entry| segment_entry.meta().num_docs() > 0);
         Ok(segment_entries)
     }
 
@@ -486,6 +489,10 @@ impl SegmentUpdater {
 
     fn load_meta(&self) -> Arc<IndexMeta> {
         self.active_index_meta.read().unwrap().clone()
+    }
+
+    pub(crate) fn committed_opstamp(&self) -> Opstamp {
+        self.load_meta().opstamp
     }
 
     pub(crate) fn make_merge_operation(&self, segment_ids: &[SegmentId]) -> MergeOperation {
@@ -611,14 +618,18 @@ impl SegmentUpdater {
         // We therefore consider merges using these two sets of segments independently.
         let merge_policy = self.get_merge_policy();
 
-        let current_opstamp = self.stamper.stamp();
-        let mut merge_candidates: Vec<MergeOperation> = merge_policy
-            .compute_merge_candidates(&uncommitted_segments)
-            .into_iter()
-            .map(|merge_candidate| {
-                MergeOperation::new(&self.merge_operations, current_opstamp, merge_candidate.0)
-            })
-            .collect();
+        let uncommitted_candidates = merge_policy.compute_merge_candidates(&uncommitted_segments);
+        let mut merge_candidates: Vec<MergeOperation> = if uncommitted_candidates.is_empty() {
+            Vec::new()
+        } else {
+            let current_opstamp = self.stamper.stamp();
+            uncommitted_candidates
+                .into_iter()
+                .map(|merge_candidate| {
+                    MergeOperation::new(&self.merge_operations, current_opstamp, merge_candidate.0)
+                })
+                .collect()
+        };
 
         let commit_opstamp = self.load_meta().opstamp;
         let committed_merge_candidates = merge_policy
@@ -643,44 +654,46 @@ impl SegmentUpdater {
         mut after_merge_segment_entry: Option<SegmentEntry>,
     ) -> crate::Result<Option<SegmentMeta>> {
         let segment_updater = self.clone();
-        let after_merge_segment_meta = after_merge_segment_entry
-            .as_ref()
-            .map(|after_merge_segment_entry| after_merge_segment_entry.meta().clone());
         self.schedule_task(move || {
             debug!(
                 "End merge {:?}",
                 after_merge_segment_entry.as_ref().map(|entry| entry.meta())
             );
+            let after_merge_segment_meta;
             {
-                if let Some(after_merge_segment_entry) = after_merge_segment_entry.as_mut() {
+                if let Some(entry) = after_merge_segment_entry.as_mut() {
                     // Deletes and commits could have happened as we were merging.
                     // We need to make sure we are up to date with deletes before accepting the
                     // segment.
-                    let mut delete_cursor = after_merge_segment_entry.delete_cursor().clone();
+                    let mut delete_cursor = entry.delete_cursor().clone();
                     if let Some(delete_operation) = delete_cursor.get() {
                         let committed_opstamp = segment_updater.load_meta().opstamp;
-                        if delete_operation.opstamp < committed_opstamp {
-                            // We are not up to date! Let's create a new tombstone file for our
-                            // freshly create split.
+                        if delete_operation.opstamp() <= committed_opstamp {
+                            // We are not up to date! Let's apply committed deletes to our
+                            // freshly created segment.
                             let index = &segment_updater.index;
-                            let segment = index.segment(after_merge_segment_entry.meta().clone());
-                            if let Err(advance_deletes_err) = advance_deletes(
-                                segment,
-                                after_merge_segment_entry,
-                                committed_opstamp,
-                            ) {
+                            let segment = index.segment(entry.meta().clone());
+                            if let Err(advance_deletes_err) =
+                                advance_deletes_inner(segment, entry, committed_opstamp, false)
+                            {
                                 error!(
                                     "Merge of {:?} was cancelled (advancing deletes failed): {:?}",
                                     merge_operation.segment_ids(),
                                     advance_deletes_err
                                 );
                                 // `merge_operations` are tracked. As it is dropped, the
-                                // the segment_ids will be available again for merge.
+                                // segment_ids will be available again for merge.
                                 return Err(advance_deletes_err);
                             }
                         }
                     }
+                    if entry.meta().num_docs() == 0 {
+                        after_merge_segment_entry = None;
+                    }
                 }
+                after_merge_segment_meta = after_merge_segment_entry
+                    .as_ref()
+                    .map(|entry| entry.meta().clone());
                 let previous_metas = segment_updater.load_meta();
                 let segments_status = segment_updater
                     .segment_manager
@@ -695,10 +708,9 @@ impl SegmentUpdater {
             } // we drop all possible handle to a now useless `SegmentMeta`.
 
             let _ = garbage_collect_files(segment_updater);
-            Ok(())
+            Ok(after_merge_segment_meta)
         })
-        .wait()?;
-        Ok(after_merge_segment_meta)
+        .wait()
     }
 
     /// Wait for current merging threads.
@@ -887,29 +899,6 @@ mod tests {
         assert!(index.searchable_segment_metas()?.is_empty());
         assert!(reader.searcher().segment_readers().is_empty());
 
-        Ok(())
-    }
-
-    #[test]
-    fn test_remove_all_segments() -> crate::Result<()> {
-        let mut schema_builder = Schema::builder();
-        let text_field = schema_builder.add_text_field("text", TEXT);
-        let index = Index::create_in_ram(schema_builder.build());
-
-        // writing the segment
-        let mut index_writer = index.writer_for_tests()?;
-        for _ in 0..100 {
-            index_writer.add_document(doc!(text_field=>"a"))?;
-            index_writer.add_document(doc!(text_field=>"b"))?;
-        }
-        index_writer.commit()?;
-
-        index_writer.segment_updater().remove_all_segments();
-        let seg_vec = index_writer
-            .segment_updater()
-            .segment_manager
-            .segment_entries();
-        assert!(seg_vec.is_empty());
         Ok(())
     }
 

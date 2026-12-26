@@ -41,6 +41,12 @@ impl SegmentEntry {
         self.alive_bitset.as_ref()
     }
 
+    /// Clears the transient `alive_bitset` once deletes have been persisted to disk
+    /// (or the segment is empty).
+    pub(crate) fn clear_alive_bitset(&mut self) {
+        self.alive_bitset = None;
+    }
+
     /// Set the `SegmentMeta` for this segment.
     pub fn set_meta(&mut self, segment_meta: SegmentMeta) {
         self.meta = segment_meta;
